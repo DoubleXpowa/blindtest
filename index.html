@@ -63,6 +63,9 @@ input[type=text]{font:500 .95rem var(--body);color:var(--ink);background:var(--s
 .prochain{border:1px dashed var(--line);border-radius:14px;padding:10px 14px}
 .prochain span{display:block;font-size:.8rem;color:var(--muted)}
 .prochain b{display:block;font-size:1.2rem}
+.artiste-ligne{display:flex;flex-direction:column;gap:3px}
+input[type=text].surnom{font-size:.82rem;padding:4px 10px;background:transparent;border-style:dashed}
+.version{text-align:center;font-weight:700;font-size:.95rem;margin:28px 0 12px;color:var(--ink)}
 .entete{padding-inline:2px;font-size:.8rem;font-weight:600;color:var(--muted)}
 .aide-mode{margin-top:8px}
 .equipe-ligne{display:flex;align-items:center;gap:8px;margin-bottom:8px}
@@ -334,7 +337,7 @@ summary{cursor:pointer;font-weight:600}
     <p class="j-pied"><button type="button" class="btn lien" id="changerNom">Changer de nom</button> <button type="button" class="btn lien" id="changerRoleJ">Changer de rôle</button></p>
     <p class="j-pied"><button type="button" class="btn" id="quitterJoueur">Quitter la partie</button></p>
   </section>
-<p class="note" id="version" style="text-align:center">Version du 31/12 à 03:30</p>
+<p class="version" id="version">Version 7 · 31/12 à 15:14</p>
 </main>
 <script>
 /*! PeerJS 1.5.4, licence MIT, (c) Michelle Bu, Eric Zhang et contributeurs */
@@ -3348,7 +3351,9 @@ function evaluerReponse(texte, piste, ids) {
     // « artiste:2 » désigne le troisième artiste d'un morceau qui en a plusieurs
     const [champ, n] = id.split(':');
     const cible = n === undefined ? piste?.[champ] : piste?.artistes?.[n];
-    const variantes = !cible ? [] : champ === 'artiste' ? variantesArtiste(cible) : variantesTitre(cible);
+    // Un surnom saisi par l'animateur vaut le nom de l'artiste
+    const surnoms = champ === 'artiste' ? String(piste?.surnoms?.[n ?? 0] ?? '').split(/[,;]/).map(x => x.trim()).filter(Boolean) : [];
+    const variantes = !cible ? [] : champ === 'artiste' ? [...variantesArtiste(cible), ...surnoms.flatMap(avecSansArticle)] : variantesTitre(cible);
     trouve[id] = analyse.mots.length > 0 && correspond(analyse, variantes);
   }
   return trouve;
@@ -3514,37 +3519,48 @@ const separerArtistes = texte => {
   const coupe = NOMS_A_VIRGULE.test(t) ? /\s*(?:;|\0)\s*/ : /\s*(?:,|;|\0|\s\/\s|\s+(?:feat|ft|featuring)(?:\.\s*|\s+))\s*/i;
   return t.split(coupe).map(a => a.trim()).filter(Boolean).slice(0, MAX_ARTISTES);
 };
-// Une case par artiste, et toujours une case vide de plus dès que la dernière est remplie
+// Une case par artiste, et toujours une case vide de plus dès que la dernière est remplie.
+// Sous chaque nom, ses surnoms (« Calo »), acceptés comme le nom : p.surnoms[n] va avec p.artistes[n].
 function champArtistes(p, sauver) {
   const zone = h('div', { class: 'a artistes' });
+  const nomDeLigne = ligne => ligne.firstElementChild.value.trim();
   const noter = () => {
-    p.artistes = [...zone.children].map(c => c.value.trim()).filter(Boolean);
+    const remplies = [...zone.children].filter(nomDeLigne);
+    p.artistes = remplies.map(nomDeLigne);
+    p.surnoms = remplies.map(l => l.lastElementChild.value.trim());
     p.artiste = p.artistes.join(', ');
   };
   const completer = () => {
-    const dernier = zone.lastElementChild;
-    if ((!dernier || dernier.value.trim()) && zone.children.length < MAX_ARTISTES) ajouter('');
+    for (const l of zone.children) l.lastElementChild.hidden = !nomDeLigne(l);
+    const derniere = zone.lastElementChild;
+    if ((!derniere || nomDeLigne(derniere)) && zone.children.length < MAX_ARTISTES) ajouter('');
   };
-  const ajouter = valeur => {
+  const enregistrer = () => { noter(); completer(); sauver(); majLancement(); };
+  const ajouter = (valeur, surnoms = '') => {
     const nom = zone.children.length ? 'Autre artiste' : 'Artiste';
-    const champ = h('input', { type: 'text', value: valeur, placeholder: nom, 'aria-label': nom });
+    const champ = h('input', { type: 'text', class: 'nom-artiste', value: valeur, placeholder: nom, 'aria-label': nom });
+    const surnom = h('input', { type: 'text', class: 'surnom', value: surnoms, placeholder: 'Surnoms : Calo, …', 'aria-label': 'Surnoms ou autres noms de cet artiste, séparés par des virgules' });
+    const ligne = h('div', { class: 'artiste-ligne' }, champ, surnom);
+    surnom.hidden = !valeur;
     champ.oninput = completer;
     champ.onchange = () => {
       const [premier, ...autres] = separerArtistes(champ.value);
       if (autres.length) { // plusieurs noms tapés dans la même case : chacun prend la sienne
         champ.value = premier;
-        let apres = champ;
-        for (const nom of autres) { ajouter(nom); const neuf = zone.lastElementChild; apres.after(neuf); apres = neuf; }
+        let apres = ligne;
+        for (const n of autres) { const neuve = ajouter(n); apres.after(neuve); apres = neuve; }
       }
-      if (!champ.value.trim() && champ !== zone.lastElementChild) champ.remove();
-      noter(); completer(); sauver(); majLancement();
+      if (!champ.value.trim() && ligne !== zone.lastElementChild) ligne.remove();
+      enregistrer();
     };
-    zone.append(champ);
+    surnom.onchange = enregistrer;
+    zone.append(ligne);
+    return ligne;
   };
   // les morceaux ajoutés auparavant avec « A, B » dans une seule case sont séparés ici
   const connus = p.artistes?.length ? p.artistes : p.artiste ? [p.artiste] : [];
-  const separes = connus.flatMap(separerArtistes).slice(0, MAX_ARTISTES);
-  separes.forEach(ajouter);
+  const separes = connus.flatMap((a, n) => separerArtistes(a).map((nom, k) => [nom, k ? '' : p.surnoms?.[n] ?? ''])).slice(0, MAX_ARTISTES);
+  for (const [nom, s] of separes) ajouter(nom, s);
   completer();
   if (separes.length !== connus.length) { noter(); sauver(); }
   return zone;

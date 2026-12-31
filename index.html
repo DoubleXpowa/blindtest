@@ -198,6 +198,10 @@ summary{cursor:pointer;font-weight:600}
 .j-classement .rang{width:1.6em;color:var(--muted);font-variant-numeric:tabular-nums}
 .j-classement .nom{flex:1;min-width:0;overflow-wrap:anywhere;font-weight:600}
 .j-classement .score{font:800 1.2rem var(--display);font-variant-numeric:tabular-nums}
+.vol{display:flex;align-items:center;gap:8px;font-weight:600;font-size:.9rem}
+.vol input{width:130px;min-width:0;accent-color:var(--accent,#3b33c9)}
+.j-son{display:grid;justify-items:center;gap:8px}
+.j-son .vol input{width:min(240px,55vw);height:32px}
 .j-pied{display:flex;flex-wrap:wrap;justify-content:center;gap:6px 22px;margin:4px 0 0}
 
 @media (max-width:820px){
@@ -227,6 +231,7 @@ summary{cursor:pointer;font-weight:600}
 <header class="haut">
   <div class="marque"><span class="mini-disque" aria-hidden="true"></span>Blind test maison</div>
   <span class="pousse"></span>
+  <label class="vol" id="volHote" hidden>Volume <input type="range" id="volumeHote" min="0" max="100" step="1"></label>
   <button type="button" class="btn" id="quitter" hidden>Quitter la partie</button>
 </header>
 
@@ -273,7 +278,7 @@ summary{cursor:pointer;font-weight:600}
           <div class="invit">
             <div id="qrInvit" role="img" aria-label="QR code du lien d’invitation"></div>
             <div class="invit-ligne"><input type="text" id="lienInvit" readonly aria-label="Lien d’invitation"><button type="button" class="btn" id="copierLien">Copier le lien</button></div>
-            <p class="note" id="noteInvit">Envoie ce lien à tes amis, ou fais-leur scanner le code. Pas de compte, rien à installer.</p>
+            <p class="note" id="noteInvit">Envoie ce lien à tes amis, ou fais-leur scanner le code. Pas de compte, rien à installer. Ils entendent la musique sur leur appareil.</p>
           </div></div>
         <div id="blocReponse" hidden><h3>Temps pour écrire une réponse</h3><div class="choix" id="choixReponse"></div></div>
         <div><h3>Nombre de manches</h3><div class="choix" id="choixManches"></div></div>
@@ -316,7 +321,13 @@ summary{cursor:pointer;font-weight:600}
     <div class="j-corps" id="jCorps"></div>
     <div class="j-bandeau" id="jBandeau" role="status" aria-live="polite" hidden></div>
     <ol class="j-classement" id="jClassement"></ol>
+    <div class="j-son" id="jSon" hidden>
+      <label class="vol">Volume <input type="range" id="volumeJoueur" min="0" max="100" step="1"></label>
+      <button type="button" class="btn primaire" id="activerSon" hidden>Activer le son</button>
+      <p class="note" id="noteSon">Le son arrive de chez l’animateur…</p>
+    </div>
     <p class="j-pied"><button type="button" class="btn lien" id="changerNom">Changer de nom</button> <button type="button" class="btn lien" id="changerRoleJ">Changer de rôle</button></p>
+    <p class="j-pied"><button type="button" class="btn" id="quitterJoueur">Quitter la partie</button></p>
   </section>
 </main>
 <script>
@@ -2684,11 +2695,15 @@ var qrcode = function() {
   }
   const envoyer = (c, m) => { try { if (c.open) c.send(m); } catch { /* connexion en train de tomber */ } };
 
+  // Qualité musique : stéréo et débit plus élevé que pour la voix
+  const musique = sdp => sdp.replace(/useinbandfec=1/g, 'useinbandfec=1;stereo=1;sprop-stereo=1;maxaveragebitrate=128000');
+
   /* --- Animateur --- */
   function retirer(c) {
     const f = distants.get(c);
     if (!f) return;
     distants.delete(c);
+    try { f.appel?.close(); } catch { /* déjà fini */ }
     signaler('left', f);
     try { c.close(); } catch { /* déjà fermée */ }
   }
@@ -2698,6 +2713,8 @@ var qrcode = function() {
       const f = { peer: `j${++compteur}`, presence: {}, updatedAt: performance.now(), vu: Date.now(), isMe: false, sameTab: false, kind: 'viewer', guest: true };
       distants.set(c, f);
       signaler('joined', f);
+      // le son de la partie part vers ce joueur
+      try { f.appel = pair.call(c.peer, son.fluxDiffusion(), { sdpTransform: musique }); } catch (e) { console.error(e); }
     });
     c.on('data', m => {
       const f = distants.get(c);
@@ -2749,6 +2766,11 @@ var qrcode = function() {
     pair = invite ? new Peer(options) : new Peer(PREFIXE + salleCode, options);
     pair.on('open', () => { if (invite) joindre(); else changerEnLigne(true); });
     if (!invite) pair.on('connection', accueillir);
+    else pair.on('call', appel => {
+      if (appel.peer !== PREFIXE + salleCode) { appel.close(); return; } // seul l'animateur peut envoyer du son
+      appel.on('stream', flux => { if (ecoute.flux !== flux) ecoute.recevoir(flux); });
+      appel.answer(undefined, { sdpTransform: musique });
+    });
     pair.on('disconnected', () => { if (!invite) changerEnLigne(false); });
     pair.on('error', e => {
       // animateur absent : le battement réessaie ; le reste (réseau, identifiant encore pris après un rechargement) : on repart
@@ -2949,6 +2971,38 @@ async function lireID3(fichier) {
 /* ---------- Moteur audio (Web Audio : rien n'apparaît dans le lecteur du système) ---------- */
 const son = {
   ctx: null, source: null, gain: null, depuis: 0, vitesse: 1, memo: new Map(),
+  // bus -> volume de cet écran -> haut-parleurs ; bus -> porte -> téléphones (à plein volume, chacun règle le sien)
+  bus: null, maitre: null, porte: null, flux: null,
+  volume: (() => { try { const v = parseFloat(localStorage.getItem('blindtest-volume-hote')); return v >= 0 && v <= 1 ? v : 1; } catch { return 1; } })(),
+  sortie() {
+    const ctx = this.contexte();
+    if (!this.bus) {
+      this.bus = ctx.createGain();
+      this.maitre = ctx.createGain();
+      this.maitre.gain.value = this.volume;
+      this.bus.connect(this.maitre).connect(ctx.destination);
+    }
+    return this.bus;
+  },
+  regler(v) {
+    this.volume = v;
+    if (this.maitre) this.maitre.gain.value = v;
+    try { localStorage.setItem('blindtest-volume-hote', String(v)); } catch { /* stockage bloqué */ }
+  },
+  fluxDiffusion() {
+    this.sortie();
+    if (!this.flux) {
+      this.porte = this.ctx.createGain();
+      this.porte.gain.value = 0;
+      const dest = this.ctx.createMediaStreamDestination();
+      this.bus.connect(this.porte).connect(dest);
+      this.flux = dest.stream;
+    }
+    this.ouvrirPorte();
+    return this.flux;
+  },
+  // Les téléphones n'entendent que la partie : l'écoute des morceaux pendant la préparation reste chez l'animateur
+  ouvrirPorte() { if (this.porte) this.porte.gain.value = typeof partie !== 'undefined' && partie?.reseau && !$('jeu').hidden ? 1 : 0; },
   contexte() {
     this.ctx ??= new (window.AudioContext || window.webkitAudioContext)();
     // Sur iPhone, joue le son même avec le bouton silencieux activé
@@ -2974,7 +3028,8 @@ const son = {
     const src = ctx.createBufferSource(), gain = ctx.createGain();
     src.buffer = buffer;
     src.playbackRate.value = vitesse;
-    src.connect(gain).connect(ctx.destination);
+    src.connect(gain).connect(this.sortie());
+    this.ouvrirPorte();
     // Fondu d'entrée, et fondu de sortie quand l'extrait finit tout seul : pas de claquement
     gain.gain.setValueAtTime(0, t);
     gain.gain.linearRampToValueAtTime(1, t + 0.015);
@@ -3007,7 +3062,8 @@ const son = {
     osc.frequency.value = frequence;
     gain.gain.setValueAtTime(0.25, ctx.currentTime);
     gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + duree);
-    osc.connect(gain).connect(ctx.destination);
+    osc.connect(gain).connect(this.sortie());
+    this.ouvrirPorte();
     osc.start();
     osc.stop(ctx.currentTime + duree);
   }
@@ -3911,6 +3967,7 @@ document.addEventListener('visibilitychange', () => {
 function montrer(ecran) {
   for (const id of ['accueil', 'prepa', 'jeu', 'fin', 'joueur']) $(id).hidden = id !== ecran;
   $('quitter').hidden = ecran !== 'jeu';
+  $('volHote').hidden = ecran !== 'prepa' && ecran !== 'jeu' && ecran !== 'fin';
   const section = $(ecran);
   section.classList.remove('entree');
   void section.offsetWidth; // relance la petite animation d'arrivée
@@ -4207,6 +4264,101 @@ const identifiantAleatoire = n => {
   crypto.getRandomValues(octets);
   return [...octets].map(x => (x % 36).toString(36)).join('');
 };
+
+/* ---------- Volume : chacun le sien ; et le son de l'animateur sur les téléphones ---------- */
+const lireVolume = cle => { try { const v = parseFloat(localStorage.getItem(cle)); return v >= 0 && v <= 1 ? v : 1; } catch { return 1; } };
+const noterVolume = (cle, v) => { try { localStorage.setItem(cle, String(v)); } catch { /* stockage bloqué */ } };
+
+// Chez le joueur : le son reçu de l'animateur
+const ecoute = {
+  flux: null, el: null, ctx: null, gain: null, volume: lireVolume('blindtest-volume-joueur'), muet: false, bloque: false,
+  // iPhone ignore le volume d'un lecteur : il faut alors passer par Web Audio
+  volumeLibre: (() => { try { const a = new Audio(); a.volume = 0.5; return a.volume === 0.5; } catch { return false; } })(),
+  lecteur() {
+    if (!this.el) { this.el = new Audio(); this.el.autoplay = true; this.el.setAttribute('playsinline', ''); }
+    return this.el;
+  },
+  recevoir(flux) {
+    this.flux = flux;
+    this.lecteur().srcObject = flux;
+    this.source?.disconnect();
+    this.source = null;
+    this.demarrer();
+  },
+  // À appeler depuis un toucher : les téléphones n'autorisent le son qu'après un geste
+  demarrer() {
+    if (navigator.audioSession) navigator.audioSession.type = 'playback';
+    if (!this.volumeLibre) {
+      this.ctx ??= new (window.AudioContext || window.webkitAudioContext)();
+      this.ctx.resume().catch(() => {});
+    }
+    if (!this.flux) return;
+    if (!this.volumeLibre && !this.source) {
+      this.gain = this.ctx.createGain();
+      this.source = this.ctx.createMediaStreamSource(this.flux);
+      this.source.connect(this.gain).connect(this.ctx.destination);
+    }
+    this.appliquer();
+    this.lecteur().play().then(() => { this.bloque = false; }, e => { if (e?.name === 'NotAllowedError') this.bloque = true; });
+  },
+  regler(v) { this.volume = v; noterVolume('blindtest-volume-joueur', v); this.appliquer(); },
+  couper(muet) { if (muet !== this.muet) { this.muet = muet; this.appliquer(); } },
+  appliquer() {
+    const v = this.muet ? 0 : this.volume;
+    const el = this.lecteur();
+    el.muted = !this.volumeLibre || v === 0; // sur iPhone, le lecteur reste muet et Web Audio joue
+    if (this.volumeLibre) el.volume = v;
+    if (this.gain) this.gain.gain.value = v;
+  },
+  aActiver() { return Boolean(this.flux) && (this.bloque || (!this.volumeLibre && this.ctx?.state !== 'running')); }
+};
+
+function brancherVolumes() {
+  const hote = $('volumeHote'), jou = $('volumeJoueur');
+  hote.value = Math.round(son.volume * 100);
+  hote.oninput = () => son.regler(hote.value / 100);
+  jou.value = Math.round(ecoute.volume * 100);
+  jou.oninput = () => { ecoute.regler(jou.value / 100); ecoute.demarrer(); };
+  $('activerSon').onclick = () => { ecoute.demarrer(); rendreJoueur(); };
+  // N'importe quel toucher de l'écran joueur suffit à débloquer le son
+  $('joueur').addEventListener('pointerdown', () => ecoute.demarrer());
+}
+function rendreSonJoueur(present) {
+  ecoute.couper(!present);
+  $('jSon').hidden = !window.SALLE_GITHUB || !present;
+  $('activerSon').hidden = !ecoute.aActiver();
+  const note = $('noteSon');
+  note.hidden = Boolean(ecoute.flux);
+}
+
+/* ---------- Quitter la partie (joueur) ---------- */
+const lireParti = () => { try { return sessionStorage.getItem('blindtest-parti') === '1'; } catch { return false; } };
+const noterParti = v => { try { if (v) sessionStorage.setItem('blindtest-parti', '1'); else sessionStorage.removeItem('blindtest-parti'); } catch { /* stockage bloqué */ } };
+let confirmeQuitter = null;
+function demanderQuitter() {
+  const b = $('quitterJoueur');
+  if (!confirmeQuitter) { // deux touchers, pour ne pas sortir par erreur
+    b.textContent = 'Toucher encore pour quitter';
+    confirmeQuitter = setTimeout(() => { confirmeQuitter = null; b.textContent = 'Quitter la partie'; }, 3000);
+    return;
+  }
+  clearTimeout(confirmeQuitter);
+  confirmeQuitter = null;
+  b.textContent = 'Quitter la partie';
+  joueur.parti = true;
+  noterParti(true);
+  if (reseau.salle) presence(PRESENCE_VIDE);
+  joueur.publie = false;
+  joueur.bandeau = null;
+  rendreJoueur();
+}
+function revenirJoueur() {
+  joueur.parti = false;
+  noterParti(false);
+  ecoute.demarrer();
+  publierJoueur();
+  rendreJoueur();
+}
 
 
 /* ---------- Animateur : joueurs connectés et état publié ---------- */
@@ -4592,6 +4744,7 @@ function ouvrirJoueur() {
   noterIdentite();
   montrer('joueur');
   joueur.actif = true;
+  joueur.parti = lireParti();
   joueur.cle = '';
   joueur.publie = false;
   if (!joueur.abonne) {
@@ -4612,7 +4765,7 @@ function fermerJoueur() {
   joueur.publie = false;
 }
 function publierJoueur() {
-  if (!reseau.salle || !joueur.nom) return;
+  if (!reseau.salle || !joueur.nom || joueur.parti) return;
   joueur.publie = true;
   presence({ role: 'joueur', pid: joueur.pid, nom: joueur.nom });
 }
@@ -4665,6 +4818,7 @@ function annoncerVerdict(e, premier) {
 function validerNom(valeur) {
   const nom = texteSur(valeur, 20);
   if (!nom) return;
+  ecoute.demarrer();
   joueur.nom = nom;
   noterIdentite();
   joueur.publie = false;
@@ -4715,7 +4869,9 @@ function rendreJoueur() {
   if (!joueur.actif) return;
   const e = joueur.etat, liste = listeJoueurs(e), moi = indexMoi(e);
   rendreBarre(e, liste, moi);
-  const vue = choisirVue(e, liste, moi);
+  const vue = joueur.parti ? { cle: 'parti', faire: () => carte(h('h2', {}, 'Tu as quitté la partie'),
+    para('Tu ne reçois plus la musique. Tu peux revenir tant que la partie continue.'),
+    h('button', { type: 'button', class: 'btn primaire grand', id: 'revenir', onclick: revenirJoueur }, 'Revenir dans la partie')) } : choisirVue(e, liste, moi);
   if (vue.cle !== joueur.cle) {
     joueur.cle = vue.cle;
     $('jCorps').replaceChildren(...[].concat(vue.faire()));
@@ -4724,7 +4880,10 @@ function rendreJoueur() {
   vue.maj?.();
   rendreAnnonce();
   rendreClassementJoueur(e, liste, moi);
-  $('changerNom').hidden = !joueur.nom;
+  $('changerNom').hidden = !joueur.nom || joueur.parti;
+  $('quitterJoueur').hidden = !joueur.nom || joueur.parti;
+  $('jClassement').hidden = joueur.parti;
+  rendreSonJoueur(Boolean(joueur.nom) && !joueur.parti && !tab(e?.x).includes(joueur.pid));
 }
 
 function rendreBarre(e, liste, moi) {
@@ -4927,6 +5086,8 @@ async function demarrer(donnees) {
   $('changerRole').onclick = versAccueil;
   $('changerRoleJ').onclick = versAccueil;
   $('changerNom').onclick = changerNom;
+  $('quitterJoueur').onclick = demanderQuitter;
+  brancherVolumes();
   if (donnees.partie) return entrer('hote', donnees); // reprise à chaud d'une partie en cours d'animation
   montrer('accueil');
   const droits = await verifierDroits();

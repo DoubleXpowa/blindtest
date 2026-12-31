@@ -59,6 +59,7 @@ input[type=text]{font:500 .95rem var(--body);color:var(--ink);background:var(--s
 .piste .ecoute{grid-area:ecoute}.piste .t{grid-area:t}.piste .a{grid-area:a}.piste .o{grid-area:o}.piste .d{grid-area:d}.piste .retirer{grid-area:retirer}
 .btn.charge{animation:souffle .7s ease-in-out infinite alternate}
 @keyframes souffle{to{opacity:.4}}
+.artistes{display:flex;flex-direction:column;gap:6px;min-width:0}
 .entete{padding-inline:2px;font-size:.8rem;font-weight:600;color:var(--muted)}
 .aide-mode{margin-top:8px}
 .equipe-ligne{display:flex;align-items:center;gap:8px;margin-bottom:8px}
@@ -3340,7 +3341,8 @@ function evaluerReponse(texte, piste, ids) {
   const analyse = analyser(texte), trouve = {};
   for (const id of ids) {
     const cible = piste?.[id];
-    const variantes = !cible ? [] : id === 'artiste' ? variantesArtiste(cible) : variantesTitre(cible);
+    // Plusieurs artistes : en trouver un seul suffit
+    const variantes = !cible ? [] : id === 'artiste' ? [cible, ...(piste.artistes ?? [])].flatMap(variantesArtiste) : variantesTitre(cible);
     trouve[id] = analyse.mots.length > 0 && correspond(analyse, variantes);
   }
   return trouve;
@@ -3435,6 +3437,8 @@ async function ajouterFichiers(liste) {
         id: nouvelId(), fichier: f.name, taille: f.size, ajout: prochainRang(), blob: f, depart: null,
         titre: id3.titre || nom.titre, artiste, oeuvre
       };
+      piste.artistes = separerArtistes(artiste);
+      piste.artiste = piste.artistes.join(', ');
       pistes.push(piste);
       $('liste').append(lignePiste(piste)); // le morceau apparaît tout de suite et se joue sans attendre l'enregistrement
       majCompte();
@@ -3495,6 +3499,36 @@ function majApercu() {
   }
 }
 
+/* ---------- Plusieurs artistes ---------- */
+const MAX_ARTISTES = 10;
+// Les étiquettes d'un fichier écrivent souvent « A; B » ou « A feat. B » : on met un artiste par case
+const separerArtistes = texte => String(texte ?? '').split(/\s*(?:;|\0|\s+(?:feat|ft|featuring)(?:\.\s*|\s+))\s*/i).map(a => a.trim()).filter(Boolean).slice(0, MAX_ARTISTES);
+// Une case par artiste, et toujours une case vide de plus dès que la dernière est remplie
+function champArtistes(p, sauver) {
+  const zone = h('div', { class: 'a artistes' });
+  const noter = () => {
+    p.artistes = [...zone.children].map(c => c.value.trim()).filter(Boolean);
+    p.artiste = p.artistes.join(', ');
+  };
+  const completer = () => {
+    const dernier = zone.lastElementChild;
+    if ((!dernier || dernier.value.trim()) && zone.children.length < MAX_ARTISTES) ajouter('');
+  };
+  const ajouter = valeur => {
+    const nom = zone.children.length ? 'Autre artiste' : 'Artiste';
+    const champ = h('input', { type: 'text', value: valeur, placeholder: nom, 'aria-label': nom });
+    champ.oninput = completer;
+    champ.onchange = () => {
+      if (!champ.value.trim() && champ !== zone.lastElementChild) champ.remove();
+      noter(); completer(); sauver(); majLancement();
+    };
+    zone.append(champ);
+  };
+  (p.artistes?.length ? p.artistes : p.artiste ? [p.artiste] : []).forEach(ajouter);
+  completer();
+  return zone;
+}
+
 /* ---------- Liste des morceaux ---------- */
 function lignePiste(p) {
   const { artiste, oeuvre } = colonnes();
@@ -3506,7 +3540,7 @@ function lignePiste(p) {
   return h('li', { class: `piste${artiste && oeuvre ? ' trois' : ''}`, 'data-id': p.id },
     h('button', { type: 'button', class: 'btn rond ecoute', 'aria-label': `Écouter ${p.titre}`, onclick: () => basculerApercu(p) }, icone('lire')),
     champ('t', 'titre', 'Titre'),
-    artiste && champ('a', 'artiste', 'Artiste'),
+    artiste && champArtistes(p, sauver),
     oeuvre && champ(artiste ? 'o' : 'a', 'oeuvre', 'Film ou série'),
     h('input', {
       type: 'text', class: 'd', value: ecrireDepart(p.depart), placeholder: 'auto', 'aria-label': 'Départ de l’extrait, en minutes et secondes',

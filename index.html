@@ -3340,9 +3340,10 @@ function correspond({ mots, bruts }, variantes) {
 function evaluerReponse(texte, piste, ids) {
   const analyse = analyser(texte), trouve = {};
   for (const id of ids) {
-    const cible = piste?.[id];
-    // Plusieurs artistes : en trouver un seul suffit
-    const variantes = !cible ? [] : id === 'artiste' ? [cible, ...(piste.artistes ?? [])].flatMap(variantesArtiste) : variantesTitre(cible);
+    // « artiste:2 » désigne le troisième artiste d'un morceau qui en a plusieurs
+    const [champ, n] = id.split(':');
+    const cible = n === undefined ? piste?.[champ] : piste?.artistes?.[n];
+    const variantes = !cible ? [] : champ === 'artiste' ? variantesArtiste(cible) : variantesTitre(cible);
     trouve[id] = analyse.mots.length > 0 && correspond(analyse, variantes);
   }
   return trouve;
@@ -3738,7 +3739,15 @@ const STATUTS = {
 };
 // Type de blind test d'une manche : toujours le même, ou tiré au sort pour « Tout mélangé »
 const modeDe = i => MODES.find(m => m.id === (partie.modes?.[i] ?? partie.mode)) || MODES[0];
-const modeCourant = () => modeDe(partie.i);
+// Plusieurs artistes : chacun est une réponse à part, qui rapporte son point
+function modeCourant() {
+  const mode = modeDe(partie.i), artistes = pisteDe(partie.i)?.artistes;
+  if (!(artistes?.length > 1) || !mode.reponses?.some(x => x.id === 'artiste')) return mode;
+  return { ...mode, reponses: mode.reponses.flatMap(x => x.id !== 'artiste' ? [x] : artistes.map((nom, n) => ({
+    // les noms ne s'affichent qu'avec la correction automatique : sur un seul écran, on ne sait pas lequel a été dit
+    id: `artiste:${n}`, nom: partie.reseau ? nom : `Artiste ${n + 1}`, artiste: true
+  }))) };
+}
 const pisteDe = i => pistes.find(p => p.id === partie.ordre[i]);
 // Secondes d'écoute de l'extrait : le palier en cours en intro éclair, sinon le réglage
 const dureeDe = (mode, palier = 0) => mode.paliers?.[palier]?.duree ?? partie.duree;
@@ -3915,7 +3924,7 @@ function juger(verdict, texte = '', raison = '') {
     manche.bloques.add(i);
     manche.info = raison === 'temps' ? `Temps écoulé pour ${equipe.nom}.` : `Raté pour ${equipe.nom}.`;
   } else if (verdict !== 'annuler') {
-    const gagnees = reponses.filter(r => manche.trouve[r.id] == null && (verdict === 'tout' || verdict === r.id));
+    const gagnees = reponses.filter(r => manche.trouve[r.id] == null && (verdict === 'tout' || (Array.isArray(verdict) ? verdict.includes(r.id) : verdict === r.id)));
     for (const r of gagnees) { manche.trouve[r.id] = i; equipe.score += valeur; }
     manche.dernier.ids = gagnees.map(r => r.id);
     manche.dernier.complet = reponses.every(r => manche.trouve[r.id] != null);
@@ -3940,7 +3949,7 @@ function reveler() {
   partie.historique[partie.i] = {
     principal, secondaire, mode: modeCourant().nom,
     trouve: modeCourant().reponses.filter(r => manche.trouve[r.id] != null)
-      .map(r => `${r.nom.toLowerCase()} : ${partie.equipes[manche.trouve[r.id]].nom}`)
+      .map(r => `${r.artiste ? r.nom : r.nom.toLowerCase()} : ${partie.equipes[manche.trouve[r.id]].nom}`)
   };
   // La musique continue pendant qu'on découvre la réponse
   const suite = manche.lecture.buffer === manche.original && manche.ecoule < manche.limite;
@@ -4027,7 +4036,9 @@ function commandes() {
     case 'buzz': {
       const libres = reponses.filter(r => manche.trouve[r.id] == null);
       return [
-        ...libres.map(r => bouton(r.bouton, () => juger(r.id), 'ok grand')),
+        ...libres.filter(r => !r.artiste).map(r => bouton(r.bouton, () => juger(r.id), 'ok grand')),
+        // plusieurs artistes : on compte combien ont été cités
+        ...libres.filter(r => r.artiste).map((r, n, a) => bouton(n ? `${n + 1} artistes justes` : '1 artiste juste', () => juger(a.slice(0, n + 1).map(x => x.id)), 'ok grand')),
         libres.length > 1 && bouton('Tout juste', () => juger('tout'), 'ok grand'),
         bouton('Raté', () => juger('rate'), 'ko grand'),
         bouton('Annuler le buzz', () => juger('annuler'))
@@ -4509,7 +4520,8 @@ function construireEtat() {
     ...etat, ecran: 'manche',
     m: {
       i: partie.i, t: partie.ordre.length, id: mode.id, nom: mode.nom, regle: mode.regle,
-      q: mode.reponses.map(r => r.nom),
+      // avant la révélation, les joueurs savent combien d'artistes chercher, pas leurs noms
+      q: [...mode.reponses.filter(r => !r.artiste).map(r => r.nom), ...(mode.reponses.some(r => r.artiste) ? [`${mode.reponses.filter(r => r.artiste).length} artistes`] : [])],
       ph: phase,
       ouvert: BUZZABLE.includes(phase) ? 1 : 0,
       bz: manche.buzzeur ?? -1,
@@ -4694,7 +4706,7 @@ function jugerReseau(i, texte, raison = '') {
   const restantes = modeCourant().reponses.filter(r => manche.trouve[r.id] == null).map(r => r.id);
   const trouve = evaluerReponse(texte, manche.piste, restantes);
   const bonnes = restantes.filter(id => trouve[id]);
-  juger(!bonnes.length ? 'rate' : bonnes.length === restantes.length ? 'tout' : bonnes[0], texte, raison);
+  juger(!bonnes.length ? 'rate' : bonnes.length === restantes.length ? 'tout' : bonnes, texte, raison);
 }
 
 // L'animateur peut défaire ou accorder un point que la correction automatique a mal jugé
@@ -4715,7 +4727,7 @@ function corriger(id) {
   d.complet = modeCourant().reponses.every(r => manche.trouve[r.id] != null);
   d.k = ++compteurVerdicts;
   const note = partie.historique[partie.i];
-  if (note) note.trouve = modeCourant().reponses.filter(r => manche.trouve[r.id] != null).map(r => `${r.nom.toLowerCase()} : ${partie.equipes[manche.trouve[r.id]].nom}`);
+  if (note) note.trouve = modeCourant().reponses.filter(r => manche.trouve[r.id] != null).map(r => `${r.artiste ? r.nom : r.nom.toLowerCase()} : ${partie.equipes[manche.trouve[r.id]].nom}`);
   if (d.complet && manche.phase !== 'revele') return reveler();
   rendreJeu();
 }

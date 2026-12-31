@@ -60,6 +60,9 @@ input[type=text]{font:500 .95rem var(--body);color:var(--ink);background:var(--s
 .btn.charge{animation:souffle .7s ease-in-out infinite alternate}
 @keyframes souffle{to{opacity:.4}}
 .artistes{display:flex;flex-direction:column;gap:6px;min-width:0}
+.prochain{border:1px dashed var(--line);border-radius:14px;padding:10px 14px}
+.prochain span{display:block;font-size:.8rem;color:var(--muted)}
+.prochain b{display:block;font-size:1.2rem}
 .entete{padding-inline:2px;font-size:.8rem;font-weight:600;color:var(--muted)}
 .aide-mode{margin-top:8px}
 .equipe-ligne{display:flex;align-items:center;gap:8px;margin-bottom:8px}
@@ -303,6 +306,7 @@ summary{cursor:pointer;font-weight:600}
         <div class="mode-manche" id="modeManche" hidden></div>
         <div class="indices" id="indices" hidden></div>
         <p class="statut" id="statut" role="status" aria-live="polite"></p>
+        <div class="prochain" id="prochain" hidden></div>
         <div class="reponse" id="reponse" hidden>
           <p class="rep-titre" id="repTitre"></p><p class="rep-artiste" id="repArtiste"></p><p class="rep-qui" id="repQui"></p>
         </div>
@@ -330,7 +334,7 @@ summary{cursor:pointer;font-weight:600}
     <p class="j-pied"><button type="button" class="btn lien" id="changerNom">Changer de nom</button> <button type="button" class="btn lien" id="changerRoleJ">Changer de rôle</button></p>
     <p class="j-pied"><button type="button" class="btn" id="quitterJoueur">Quitter la partie</button></p>
   </section>
-<p class="note" id="version" style="text-align:center">Version du 31/12 à 03:22</p>
+<p class="note" id="version" style="text-align:center">Version du 31/12 à 03:30</p>
 </main>
 <script>
 /*! PeerJS 1.5.4, licence MIT, (c) Michelle Bu, Eric Zhang et contributeurs */
@@ -3503,8 +3507,13 @@ function majApercu() {
 
 /* ---------- Plusieurs artistes ---------- */
 const MAX_ARTISTES = 10;
-// Les étiquettes d'un fichier écrivent souvent « A; B » ou « A feat. B » : on met un artiste par case
-const separerArtistes = texte => String(texte ?? '').split(/\s*(?:;|\0|\s+(?:feat|ft|featuring)(?:\.\s*|\s+))\s*/i).map(a => a.trim()).filter(Boolean).slice(0, MAX_ARTISTES);
+// « A, B », « A; B », « A / B » ou « A feat. B » : un artiste par case. « & » reste (Simon & Garfunkel), « AC/DC » aussi.
+const NOMS_A_VIRGULE = /^(earth, wind|crosby, stills|emerson, lake|tyler, the creator)/i; // des noms de groupe, pas des listes
+const separerArtistes = texte => {
+  const t = String(texte ?? '').trim();
+  const coupe = NOMS_A_VIRGULE.test(t) ? /\s*(?:;|\0)\s*/ : /\s*(?:,|;|\0|\s\/\s|\s+(?:feat|ft|featuring)(?:\.\s*|\s+))\s*/i;
+  return t.split(coupe).map(a => a.trim()).filter(Boolean).slice(0, MAX_ARTISTES);
+};
 // Une case par artiste, et toujours une case vide de plus dès que la dernière est remplie
 function champArtistes(p, sauver) {
   const zone = h('div', { class: 'a artistes' });
@@ -3521,13 +3530,23 @@ function champArtistes(p, sauver) {
     const champ = h('input', { type: 'text', value: valeur, placeholder: nom, 'aria-label': nom });
     champ.oninput = completer;
     champ.onchange = () => {
+      const [premier, ...autres] = separerArtistes(champ.value);
+      if (autres.length) { // plusieurs noms tapés dans la même case : chacun prend la sienne
+        champ.value = premier;
+        let apres = champ;
+        for (const nom of autres) { ajouter(nom); const neuf = zone.lastElementChild; apres.after(neuf); apres = neuf; }
+      }
       if (!champ.value.trim() && champ !== zone.lastElementChild) champ.remove();
       noter(); completer(); sauver(); majLancement();
     };
     zone.append(champ);
   };
-  (p.artistes?.length ? p.artistes : p.artiste ? [p.artiste] : []).forEach(ajouter);
+  // les morceaux ajoutés auparavant avec « A, B » dans une seule case sont séparés ici
+  const connus = p.artistes?.length ? p.artistes : p.artiste ? [p.artiste] : [];
+  const separes = connus.flatMap(separerArtistes).slice(0, MAX_ARTISTES);
+  separes.forEach(ajouter);
   completer();
+  if (separes.length !== connus.length) { noter(); sauver(); }
   return zone;
 }
 
@@ -4019,6 +4038,22 @@ function montrer(ecran) {
   window.scrollTo(0, 0);
 }
 
+// Avant de lancer l'extrait, l'animateur voit ce qui va passer (rien de ceci n'est envoyé aux joueurs)
+function rendreProchain() {
+  const zone = $('prochain'), attente = manche.phase === 'pret' || manche.phase === 'chargement';
+  zone.hidden = !attente;
+  if (!attente) { zone.replaceChildren(); zone.dataset.piste = ''; return; }
+  const p = manche.piste, cle = `${partie.i}:${p.id}`;
+  if (zone.dataset.piste === cle) return;
+  zone.dataset.piste = cle;
+  const detail = () => [h('span', {}, 'Prochain morceau (toi seul)'), h('b', {}, p.titre || 'Titre non renseigné'),
+    ...[p.artiste, p.oeuvre].filter(Boolean).map(t => h('div', {}, t))];
+  // Sur un seul écran, les équipes le regardent aussi : le morceau ne s'affiche qu'à la demande
+  zone.replaceChildren(...(partie.reseau ? detail() : [h('button', { type: 'button', class: 'btn lien', onclick: ev => {
+    ev.currentTarget.blur();
+    zone.replaceChildren(...detail());
+  } }, 'Voir le prochain morceau')]));
+}
 function commandes() {
   const { paliers, reponses } = modeCourant();
   const suivant = paliers?.[manche.palier + 1];
@@ -4134,6 +4169,7 @@ function rendreJeu() {
   $('jeu').style.setProperty('--tour', `${1.8 / (revele ? 1 : m.lecture?.vitesse ?? 1)}s`);
   rendreBandeau();
   rendreIndices();
+  rendreProchain();
   $('statut').textContent = m.phase === 'buzz' ? `${partie.equipes[m.buzzeur].nom} ${partie.reseau ? 'écrit sa réponse…' : 'répond !'}` : m.info || STATUTS[m.phase];
   $('reponse').hidden = !revele;
   if (revele) {

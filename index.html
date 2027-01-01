@@ -353,7 +353,7 @@ summary{cursor:pointer;font-weight:600}
     <p class="j-pied"><button type="button" class="btn lien" id="changerNom">Changer de nom</button> <button type="button" class="btn lien" id="changerRoleJ">Changer de rôle</button></p>
     <p class="j-pied"><button type="button" class="btn" id="quitterJoueur">Quitter la partie</button></p>
   </section>
-<p class="version" id="version">Version 12 · 01/01 à 01:45</p>
+<p class="version" id="version">Version 13 · 01/01 à 01:51</p>
 </main>
 <script>
 /*! PeerJS 1.5.4, licence MIT, (c) Michelle Bu, Eric Zhang et contributeurs */
@@ -4158,20 +4158,24 @@ function montrer(ecran) {
 }
 
 // Avant de lancer l'extrait, l'animateur voit ce qui va passer (rien de ceci n'est envoyé aux joueurs)
+// L'animateur garde le titre et les artistes sous les yeux jusqu'à la révélation (qui les affiche en grand)
 function rendreProchain() {
   const zone = $('prochain'), attente = manche.phase === 'pret' || manche.phase === 'chargement';
-  zone.hidden = !attente;
-  if (!attente) { zone.replaceChildren(); zone.dataset.piste = ''; return; }
+  zone.hidden = manche.phase === 'revele';
+  if (zone.hidden) { zone.replaceChildren(); zone.dataset.piste = ''; return; }
   const p = manche.piste, cle = `${partie.i}:${p.id}`;
-  if (zone.dataset.piste === cle) return;
-  zone.dataset.piste = cle;
-  const detail = () => [h('span', {}, 'Prochain morceau (toi seul)'), h('b', {}, p.titre || 'Titre non renseigné'),
-    ...[p.artiste, p.oeuvre].filter(Boolean).map(t => h('div', {}, t))];
+  if (zone.dataset.piste !== cle) { zone.dataset.piste = cle; zone.dataset.ouvert = ''; zone.dataset.etat = ''; }
   // Sur un seul écran, les équipes le regardent aussi : le morceau ne s'affiche qu'à la demande
-  zone.replaceChildren(...(partie.reseau ? detail() : [h('button', { type: 'button', class: 'btn lien', onclick: ev => {
+  const ouvert = partie.reseau || Boolean(zone.dataset.ouvert), etat = `${attente}|${ouvert}`;
+  if (zone.dataset.etat === etat) return;
+  zone.dataset.etat = etat;
+  if (!ouvert) return zone.replaceChildren(h('button', { type: 'button', class: 'btn lien', onclick: ev => {
     ev.currentTarget.blur();
-    zone.replaceChildren(...detail());
-  } }, 'Voir le prochain morceau')]));
+    zone.dataset.ouvert = '1';
+    rendreProchain();
+  } }, attente ? 'Voir le prochain morceau' : 'Voir le morceau'));
+  zone.replaceChildren(h('span', {}, `${attente ? 'Prochain morceau' : 'Morceau en cours'} (toi seul)`), h('b', {}, p.titre || 'Titre non renseigné'),
+    ...[p.artiste, p.oeuvre].filter(Boolean).map(t => h('div', {}, t)));
 }
 function commandes() {
   const { paliers, reponses } = modeCourant();

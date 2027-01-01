@@ -268,8 +268,9 @@ summary{cursor:pointer;font-weight:600}
         </div>
         <div class="bloc-dossier" id="blocDossier" hidden>
           <button type="button" class="btn" id="choisirDossier">Choisir un dossier de musiques</button>
+        <button type="button" class="btn" id="actualiser">Actualiser</button>
           <input type="file" id="dossierSimple" webkitdirectory multiple hidden>
-          <p class="note" id="noteDossier" hidden>Ce navigateur ne suit pas les dossiers : choisis-le à nouveau pour ajouter les nouveaux fichiers. Chrome ou Edge le font tout seuls.</p>
+          <p class="note" id="noteDossier" hidden>Avec ce navigateur, clique sur « Actualiser » et choisis ton dossier à chaque changement. Chrome, Edge et l’application PC suivent le dossier tout seuls.</p>
           <div id="dossierEtat" hidden></div>
         </div>
         <p class="note" id="alerte" role="status" hidden></p>
@@ -346,7 +347,7 @@ summary{cursor:pointer;font-weight:600}
     <p class="j-pied"><button type="button" class="btn lien" id="changerNom">Changer de nom</button> <button type="button" class="btn lien" id="changerRoleJ">Changer de rôle</button></p>
     <p class="j-pied"><button type="button" class="btn" id="quitterJoueur">Quitter la partie</button></p>
   </section>
-<p class="version" id="version">Version 10 · 01/01 à 01:25</p>
+<p class="version" id="version">Version 11 · 01/01 à 01:36</p>
 </main>
 <script>
 /*! PeerJS 1.5.4, licence MIT, (c) Michelle Bu, Eric Zhang et contributeurs */
@@ -4546,6 +4547,12 @@ function baseDossier(mode, action) {
 // « pret » : pas un fichier en cours d'écriture (au clic sur « Actualiser », on les prend tous)
 const pret = (modifie, taille, force) => Boolean(taille) && (force || Date.now() - modifie > 3000 || modifie > Date.now());
 async function fichiersDuDossier(rep, force = false, profondeur = 0, trouves = [], ici = '') {
+  if (rep.liste) { // Firefox, Safari
+    return rep.liste.filter(f => AUDIO.test(f.name)).map(f => {
+      const chemin = f.webkitRelativePath.split('/').slice(1).join('/') || f.name;
+      return { name: f.name, size: f.size, modifie: f.lastModified, chemin, pret: Boolean(f.size), lire: async () => Object.assign(f, { chemin }) };
+    });
+  }
   if (window.bureau) { // application PC : on ne lit le contenu que des fichiers nouveaux ou modifiés
     return (await window.bureau.lister(rep.chemin)).map(f => {
       const chemin = f.chemin.slice(rep.chemin.length).replace(/\\/g, '/').replace(/^\//, '');
@@ -4646,7 +4653,6 @@ function rendreDossier(message = '') {
       rendreDossier();
       lireDossier();
     }),
-    dossier.permis ? bouton('Actualiser', 'btn primaire', () => lireDossier({ actualiser: true })) : null,
     bouton('Ne plus suivre ce dossier', 'btn lien', async () => {
       dossier.poignee = null;
       noterIgnores(new Set());
@@ -4656,7 +4662,18 @@ function rendreDossier(message = '') {
   ].filter(Boolean));
 }
 
-async function choisirDossier() {
+// Toujours visible : choisit le dossier s'il n'y en a pas, redemande l'accès s'il le faut
+async function actualiserDossier() {
+  if (!window.bureau && !window.showDirectoryPicker) return $('dossierSimple').click(); // on rouvre le dossier à la main
+  if (!dossier.poignee) return choisirDossier({ actualiser: true });
+  if (!dossier.permis) {
+    try { dossier.permis = await dossier.poignee.requestPermission({ mode: 'read' }) === 'granted'; } catch (e) { console.error(e); }
+    rendreDossier();
+  }
+  await lireDossier({ actualiser: true });
+}
+
+async function choisirDossier({ actualiser = false } = {}) {
   if (!window.bureau && !window.showDirectoryPicker) return $('dossierSimple').click(); // Firefox, Safari : on le relit à la main
   let d;
   try { d = window.bureau ? await window.bureau.choisirDossier() : await window.showDirectoryPicker({ id: 'blindtest', mode: 'read' }); } catch { return; }
@@ -4666,15 +4683,24 @@ async function choisirDossier() {
   noterIgnores(new Set());
   await baseDossier('readwrite', s => s.put(d, 'dossier')).catch(e => console.error(e));
   rendreDossier('Lecture du dossier…');
-  lireDossier();
+  lireDossier({ actualiser });
 }
 
 async function brancherDossier() {
   if (dossier.branche || !window.SALLE_GITHUB) return;
   dossier.branche = true;
   $('blocDossier').hidden = false;
-  $('choisirDossier').onclick = choisirDossier;
-  $('dossierSimple').onchange = async e => { await ajouterFichiers([...e.target.files].filter(f => AUDIO.test(f.name))); e.target.value = ''; };
+  $('choisirDossier').onclick = () => choisirDossier();
+  $('actualiser').onclick = actualiserDossier;
+  // Firefox, Safari : le dossier choisi à la main est traité comme une lecture du dossier suivi
+  $('dossierSimple').onchange = async e => {
+    const liste = [...e.target.files];
+    e.target.value = '';
+    if (!liste.length) return;
+    dossier.poignee = { name: liste[0].webkitRelativePath.split('/')[0] || 'Musiques', liste };
+    dossier.permis = true;
+    await lireDossier({ actualiser: true });
+  };
   if (!window.bureau && !window.showDirectoryPicker) {
     $('noteDossier').hidden = false;
     return;

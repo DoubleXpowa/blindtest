@@ -346,7 +346,7 @@ summary{cursor:pointer;font-weight:600}
     <p class="j-pied"><button type="button" class="btn lien" id="changerNom">Changer de nom</button> <button type="button" class="btn lien" id="changerRoleJ">Changer de rôle</button></p>
     <p class="j-pied"><button type="button" class="btn" id="quitterJoueur">Quitter la partie</button></p>
   </section>
-<p class="version" id="version">Version 9 · 01/01 à 01:04</p>
+<p class="version" id="version">Version 10 · 01/01 à 01:25</p>
 </main>
 <script>
 /*! PeerJS 1.5.4, licence MIT, (c) Michelle Bu, Eric Zhang et contributeurs */
@@ -3439,6 +3439,46 @@ function majProgres() {
   }
 }
 
+// Titre, artiste et film d'après les étiquettes du fichier, sinon d'après son nom
+async function infosFichier(f) {
+  const nom = depuisNom(f.name), id3 = await lireID3(f);
+  // Windows (Propriétés > Détails) sépare les artistes par « / » sans espaces ; « AC/DC » reste entier
+  let oeuvre = oeuvreDepuisAlbum(id3.album), artiste = (id3.artiste || nom.artiste).replace(/(?<=[^/]{3})\/(?=[^/]{3})/g, '; ');
+  // En « Films et séries » seul, un fichier « Film - Titre » donne le film
+  if (!oeuvre && reglages.mode === 'films' && nom.artiste) {
+    oeuvre = nom.artiste;
+    artiste = id3.artiste || '';
+  }
+  return { titre: id3.titre || nom.titre, artiste, oeuvre };
+}
+
+// Fichier modifié dans le dossier : on reprend seulement ce qui a changé dans le fichier,
+// le reste (corrections faites ici, surnoms, départ) est gardé. Renvoie vrai si la liste doit être redessinée.
+async function actualiserPiste(p, f) {
+  const lie = p.chemin !== undefined;
+  const pareil = p.taille === f.size && (p.modifie === undefined || p.modifie === f.modifie);
+  if (lie && pareil && p.chemin === f.chemin) return false;
+  const fichier = await f.lire(), infos = await infosFichier(fichier);
+  let visible = false;
+  if (!pareil) {
+    for (const c of ['titre', 'oeuvre']) if ((!p.lu || p.lu[c] !== infos[c]) && p[c] !== infos[c]) { p[c] = infos[c]; visible = true; }
+    if (!p.lu || p.lu.artiste !== infos.artiste) {
+      const surnoms = new Map((p.artistes ?? []).map((a, n) => [a.toLowerCase(), p.surnoms?.[n] ?? '']));
+      const artistes = separerArtistes(infos.artiste);
+      if (artistes.join('|') !== (p.artistes ?? []).join('|')) visible = true;
+      p.artistes = artistes;
+      p.surnoms = artistes.map(a => surnoms.get(a.toLowerCase()) ?? '');
+      p.artiste = artistes.join(', ');
+    }
+    if (apercu === p.id) arreterApercu();
+    son.memo.delete(p.id);
+  }
+  // pour un morceau pas encore relié au dossier et inchangé, on note seulement où il est
+  Object.assign(p, { blob: fichier, fichier: f.name, taille: f.size, modifie: f.modifie, chemin: f.chemin, lu: infos });
+  enFile(() => stock.ecrire(p));
+  return visible;
+}
+
 async function ajouterFichiers(liste) {
   const tous = [...liste];
   if (!tous.length) return;
@@ -3452,18 +3492,13 @@ async function ajouterFichiers(liste) {
     if (connus.has(cle)) doublons++;
     else {
       connus.add(cle);
-      const nom = depuisNom(f.name), id3 = await lireID3(f);
-      let oeuvre = oeuvreDepuisAlbum(id3.album), artiste = id3.artiste || nom.artiste;
-      // En « Films et séries » seul, un fichier « Film - Titre » donne le film
-      if (!oeuvre && reglages.mode === 'films' && nom.artiste) {
-        oeuvre = nom.artiste;
-        artiste = id3.artiste || '';
-      }
+      const infos = await infosFichier(f);
       const piste = {
         id: nouvelId(), fichier: f.name, taille: f.size, ajout: prochainRang(), blob: f, depart: null,
-        titre: id3.titre || nom.titre, artiste, oeuvre
+        chemin: f.chemin, modifie: f.lastModified, lu: infos, // lu : ce que disait le fichier, pour voir ce qui change ensuite
+        ...infos
       };
-      piste.artistes = separerArtistes(artiste);
+      piste.artistes = separerArtistes(infos.artiste);
       piste.artiste = piste.artistes.join(', ');
       pistes.push(piste);
       $('liste').append(lignePiste(piste)); // le morceau apparaît tout de suite et se joue sans attendre l'enregistrement
@@ -4486,7 +4521,10 @@ const noterIgnores = s => { try { if (s.size) localStorage.setItem('blindtest-ig
 function ignorerFichiers(liste) {
   if (!dossier.poignee) return;
   const s = lireIgnores();
-  for (const p of liste) s.add(clefFichier(p.fichier, p.taille));
+  for (const p of liste) {
+    s.add(clefFichier(p.fichier, p.taille));
+    if (p.chemin) s.add(p.chemin);
+  }
   noterIgnores(s);
 }
 
@@ -4504,39 +4542,92 @@ function baseDossier(mode, action) {
   });
 }
 
-async function fichiersDuDossier(rep, profondeur = 0, trouves = []) {
-  if (window.bureau) // application PC : on ne lit le contenu que des fichiers nouveaux
-    return (await window.bureau.lister(rep.chemin)).filter(f => Date.now() - f.modifie > 3000 || f.modifie > Date.now())
-      .map(f => ({ name: f.nom, size: f.taille, lire: async () => new File([await window.bureau.lire(f.chemin)], f.nom) }));
+// Chaque fichier : nom, taille, date de modification, place dans le dossier, et de quoi le lire
+// « pret » : pas un fichier en cours d'écriture (au clic sur « Actualiser », on les prend tous)
+const pret = (modifie, taille, force) => Boolean(taille) && (force || Date.now() - modifie > 3000 || modifie > Date.now());
+async function fichiersDuDossier(rep, force = false, profondeur = 0, trouves = [], ici = '') {
+  if (window.bureau) { // application PC : on ne lit le contenu que des fichiers nouveaux ou modifiés
+    return (await window.bureau.lister(rep.chemin)).map(f => {
+      const chemin = f.chemin.slice(rep.chemin.length).replace(/\\/g, '/').replace(/^\//, '');
+      return { name: f.nom, size: f.taille, modifie: f.modifie, chemin, pret: pret(f.modifie, f.taille, force),
+        lire: async () => Object.assign(new File([await window.bureau.lire(f.chemin)], f.nom, { lastModified: f.modifie }), { chemin }) };
+    });
+  }
   for await (const e of rep.values()) {
-    if (e.kind === 'directory') { if (profondeur < 4) await fichiersDuDossier(e, profondeur + 1, trouves); }
+    if (e.kind === 'directory') { if (profondeur < 4) await fichiersDuDossier(e, force, profondeur + 1, trouves, `${ici}${e.name}/`); }
     else if (AUDIO.test(e.name)) {
+      const chemin = ici + e.name;
       try {
         const f = await e.getFile();
-        if (f.size && Date.now() - f.lastModified > 3000 || f.size && f.lastModified > Date.now()) trouves.push(f); // pas un fichier en cours de copie
-      } catch { /* fichier déplacé entre-temps */ }
+        trouves.push({ name: f.name, size: f.size, modifie: f.lastModified, chemin, pret: pret(f.lastModified, f.size, force),
+          lire: async () => Object.assign(f, { chemin }) });
+      } catch { trouves.push({ name: e.name, chemin, pret: false }); } // illisible pour l'instant, mais toujours là
     }
   }
   return trouves;
 }
 
-async function lireDossier() {
+// Retrouve à quel morceau de la liste correspond chaque fichier ; ceux qui restent sont nouveaux
+function relier(fichiers) {
+  const paires = new Map(), prises = new Set(), presents = new Set(fichiers.map(f => f.chemin));
+  const passe = test => {
+    for (const f of fichiers) {
+      if (paires.has(f)) continue;
+      const p = pistes.find(p => !prises.has(p) && test(p, f));
+      if (p) { paires.set(f, p); prises.add(p); }
+    }
+  };
+  passe((p, f) => p.chemin === f.chemin);
+  passe((p, f) => p.chemin === undefined && p.fichier === f.name && p.taille === f.size); // ajouté avant, ou à la main
+  passe((p, f) => p.chemin !== undefined && !presents.has(p.chemin) && p.taille === f.size && p.modifie === f.modifie); // renommé ou déplacé
+  passe((p, f) => p.chemin === undefined && p.fichier === f.name); // ajouté avant, modifié depuis
+  return paires;
+}
+
+// actualiser : clic sur le bouton, la liste perd aussi les morceaux qui ne sont plus dans le dossier
+async function lireDossier({ actualiser = false } = {}) {
+  while (actualiser && dossier.occupe) await new Promise(r => setTimeout(r, 100));
   if (!dossier.poignee || !dossier.permis || dossier.occupe || $('prepa').hidden || analyse.total) return;
   dossier.occupe = true;
   try {
+    const fichiers = await fichiersDuDossier(dossier.poignee, actualiser), paires = relier(fichiers);
+    let changes = 0;
+    for (const [f, p] of paires) {
+      if (!f.pret) continue;
+      try { if (await actualiserPiste(p, f)) changes++; } catch (e) { console.error(e); } // réessayé à la lecture suivante
+    }
+    // Dossier vide : sûrement un disque débranché ou un mauvais dossier, on ne vide pas la liste
+    let partis = [];
+    if (actualiser && fichiers.length) {
+      const presents = new Set(fichiers.map(f => f.chemin)), gardes = new Set(paires.values());
+      partis = pistes.filter(p => p.chemin !== undefined && !presents.has(p.chemin) && !gardes.has(p));
+      for (const p of partis) {
+        if (apercu === p.id) arreterApercu();
+        son.memo.delete(p.id);
+        enFile(() => stock.retirer(p.id));
+      }
+      pistes = pistes.filter(p => !partis.includes(p));
+    }
+    if (changes || partis.length) rendreBibliotheque();
     const ignores = lireIgnores(), connus = new Set(pistes.map(p => clefFichier(p.fichier, p.taille)));
-    const neufs = (await fichiersDuDossier(dossier.poignee)).filter(f => {
+    const neufs = fichiers.filter(f => {
       const c = clefFichier(f.name, f.size);
-      if (connus.has(c) || ignores.has(c)) return false;
+      if (!f.pret || paires.has(f) || connus.has(c) || ignores.has(c) || ignores.has(f.chemin)) return false;
       connus.add(c);
       return true;
     }).sort((a, b) => a.name.localeCompare(b.name, 'fr'));
     if (neufs.length) {
-      const fichiers = [];
-      for (const f of neufs) fichiers.push(f.lire ? await f.lire() : f);
-      await ajouterFichiers(fichiers);
+      const lus = [];
+      for (const f of neufs) lus.push(await f.lire());
+      await ajouterFichiers(lus);
     }
-    rendreDossier(neufs.length ? `${pluriel(neufs.length, 'morceau', 'morceaux')} ajouté${neufs.length > 1 ? 's' : ''}.` : '');
+    const bilan = [
+      neufs.length && `${pluriel(neufs.length, 'morceau', 'x')} ajouté${neufs.length > 1 ? 's' : ''}.`,
+      changes && `${pluriel(changes, 'morceau', 'x')} mis à jour.`,
+      partis.length && `${pluriel(partis.length, 'morceau', 'x')} retiré${partis.length > 1 ? 's' : ''} (plus dans le dossier).`,
+      actualiser && !fichiers.length && 'Le dossier est vide : la liste est gardée.'
+    ].filter(Boolean).join(' ') || (actualiser ? 'Tout est à jour.' : '');
+    rendreDossier(bilan);
   } catch (e) {
     console.error(e);
     rendreDossier('Dossier introuvable : il a peut-être été déplacé ou renommé. Choisis-le à nouveau.');
@@ -4555,6 +4646,7 @@ function rendreDossier(message = '') {
       rendreDossier();
       lireDossier();
     }),
+    dossier.permis ? bouton('Actualiser', 'btn primaire', () => lireDossier({ actualiser: true })) : null,
     bouton('Ne plus suivre ce dossier', 'btn lien', async () => {
       dossier.poignee = null;
       noterIgnores(new Set());
@@ -4587,7 +4679,7 @@ async function brancherDossier() {
     $('noteDossier').hidden = false;
     return;
   }
-  window.addEventListener('focus', lireDossier);
+  window.addEventListener('focus', () => lireDossier());
   document.addEventListener('visibilitychange', () => { if (!document.hidden) lireDossier(); });
   setInterval(() => { if (!document.hidden) lireDossier(); }, 15000);
   try {

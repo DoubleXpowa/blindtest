@@ -69,6 +69,9 @@ input[type=text].surnom{font-size:.82rem;padding:4px 10px;background:transparent
 .bloc-dossier{display:grid;gap:8px;justify-items:center;text-align:center;margin-top:10px}
 #dossierEtat{display:grid;gap:8px;justify-items:center}
 .entete{padding-inline:2px;font-size:.8rem;font-weight:600;color:var(--muted)}
+.tri{font:inherit;color:inherit;background:none;border:0;padding:4px 0;cursor:pointer;text-align:left;text-decoration:underline dotted;text-underline-offset:3px}
+.tri:hover,.tri.actif{color:var(--ink)}
+.recherche{width:100%;box-sizing:border-box;margin-top:10px;font:inherit;color:var(--ink);background:var(--surface);border:1px solid var(--line);border-radius:999px;padding:8px 14px}
 .aide-mode{margin-top:8px}
 .equipe-ligne{display:flex;align-items:center;gap:8px;margin-bottom:8px}
 .pastille{width:14px;height:14px;border-radius:50%;background:var(--c);flex:none}
@@ -225,7 +228,8 @@ summary{cursor:pointer;font-weight:600}
   .panneau{padding:16px}
   .piste,.piste.trois{grid-template-columns:38px minmax(0,1fr) 64px 38px;grid-template-areas:"ecoute t t retirer" "ecoute a d retirer";padding-bottom:10px;border-bottom:1px solid var(--line)}
   .piste.trois{grid-template-areas:"ecoute t t retirer" "ecoute a a retirer" "ecoute o d retirer"}
-  .entete{display:none}
+  .piste.entete{display:flex;gap:18px}
+  .entete .d{display:none}
   .equipes{grid-template-columns:repeat(2,minmax(0,1fr))}
 }
 @media (prefers-reduced-motion:reduce){.disque,.reponse,.entree,.mode-nom,.mode-regle,.btn.charge,.j-bandeau{animation:none}.j-buzz,.j-reste i{transition:none}}
@@ -275,8 +279,10 @@ summary{cursor:pointer;font-weight:600}
         </div>
         <p class="note" id="alerte" role="status" hidden></p>
         <p class="note" id="progres" role="status" hidden></p>
-        <div class="piste entete" id="entete" hidden><span class="t">Titre</span><span class="a" id="enteteA">Artiste</span><span class="o" id="enteteO" hidden>Film ou série</span><span class="d">Départ</span></div>
+        <input type="search" class="recherche" id="recherche" placeholder="Rechercher un titre, un artiste…" aria-label="Rechercher un morceau" autocomplete="off" hidden>
+        <div class="piste entete" id="entete" hidden><button type="button" class="t tri" id="triTitre">Titre</button><button type="button" class="a tri" id="enteteA">Artiste</button><button type="button" class="o tri" id="enteteO" hidden>Film ou série</button><span class="d">Départ</span></div>
         <ul class="liste" id="liste"></ul>
+        <p class="note" id="aucun" hidden>Aucun morceau ne correspond à ta recherche.</p>
         <p class="note" id="aideFilms" hidden>Indique le film ou la série de chaque morceau à faire deviner. Des fichiers nommés «&nbsp;Film - Titre&nbsp;», ajoutés avec ce type choisi, remplissent la case tout seuls.</p>
         <p class="note">Tes fichiers restent sur cet appareil. La case «&nbsp;auto&nbsp;» permet de choisir où commence l'extrait, par exemple 1:05.</p>
         <div><button type="button" class="btn lien" id="vider" hidden>Tout retirer</button></div>
@@ -347,7 +353,7 @@ summary{cursor:pointer;font-weight:600}
     <p class="j-pied"><button type="button" class="btn lien" id="changerNom">Changer de nom</button> <button type="button" class="btn lien" id="changerRoleJ">Changer de rôle</button></p>
     <p class="j-pied"><button type="button" class="btn" id="quitterJoueur">Quitter la partie</button></p>
   </section>
-<p class="version" id="version">Version 11 · 01/01 à 01:36</p>
+<p class="version" id="version">Version 12 · 01/01 à 01:45</p>
 </main>
 <script>
 /*! PeerJS 1.5.4, licence MIT, (c) Michelle Bu, Eric Zhang et contributeurs */
@@ -3511,6 +3517,7 @@ async function ajouterFichiers(liste) {
   }
   analyse = { fait: 0, total: 0 };
   majProgres();
+  if (tri.cle) rendreBibliotheque(); // les nouveaux prennent leur place dans le tri
   const messages = [];
   if (tous.length > audio.length) messages.push(`${pluriel(tous.length - audio.length, 'fichier')} sans son, laissé de côté.`);
   if (doublons) messages.push(`${pluriel(doublons, 'doublon')} déjà dans la liste.`);
@@ -3670,14 +3677,57 @@ async function completerOeuvres() {
 function majCompte() {
   $('entete').hidden = !pistes.length;
   $('vider').hidden = !pistes.length;
-  $('compte').textContent = pistes.length ? pluriel(pistes.length, 'morceau', 'x') : '';
+  $('recherche').hidden = !pistes.length;
+  if (!pistes.length) $('recherche').value = '';
+  filtrer();
   majLancement();
 }
+/* ---------- Tri et recherche : seulement l'affichage, la partie pioche toujours dans tous les morceaux ---------- */
+const tri = { cle: '', sens: 1 }; // cle vide : ordre d'ajout
+const sansAccent = s => String(s ?? '').normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
+const ordonnees = () => !tri.cle ? pistes : [...pistes].sort((a, b) => {
+  const x = String(a[tri.cle] ?? ''), y = String(b[tri.cle] ?? '');
+  if (!x !== !y) return x ? -1 : 1; // les cases vides restent à la fin
+  return tri.sens * x.localeCompare(y, 'fr', { sensitivity: 'base', numeric: true }) || String(a.titre).localeCompare(String(b.titre), 'fr');
+});
+// Un clic : de A à Z ; deux : de Z à A ; trois : retour à l'ordre d'ajout
+function trier(cle) {
+  if (tri.cle !== cle) Object.assign(tri, { cle, sens: 1 });
+  else if (tri.sens === 1) tri.sens = -1;
+  else Object.assign(tri, { cle: '', sens: 1 });
+  rendreBibliotheque();
+}
+function filtrer() {
+  const mots = sansAccent($('recherche').value).split(/\s+/).filter(Boolean);
+  const parId = new Map(pistes.map(p => [p.id, p]));
+  let vus = 0;
+  for (const ligne of $('liste').children) {
+    const p = parId.get(ligne.dataset.id);
+    const texte = p ? sansAccent([p.titre, p.artiste, ...(p.surnoms ?? []), p.oeuvre, p.fichier].join(' ')) : '';
+    ligne.hidden = !mots.every(m => texte.includes(m));
+    if (!ligne.hidden) vus++;
+  }
+  $('aucun').hidden = !mots.length || vus > 0 || !pistes.length;
+  $('compte').textContent = !pistes.length ? '' : mots.length ? `${vus} sur ${pluriel(pistes.length, 'morceau', 'x')}` : pluriel(pistes.length, 'morceau', 'x');
+}
+function majEntete() {
+  const { artiste } = colonnes();
+  const titres = [[$('triTitre'), 'titre', 'Titre'], [$('enteteA'), artiste ? 'artiste' : 'oeuvre', artiste ? 'Artiste' : 'Film ou série'], [$('enteteO'), 'oeuvre', 'Film ou série']];
+  for (const [b, cle, texte] of titres) {
+    const actif = tri.cle === cle;
+    b.textContent = actif ? `${texte} ${tri.sens === 1 ? '▲' : '▼'}` : texte;
+    b.classList.toggle('actif', actif);
+    b.setAttribute('aria-label', `Trier par ${texte.toLowerCase()}`);
+    b.onclick = () => trier(cle);
+  }
+  $('recherche').oninput = filtrer;
+}
+
 function rendreBibliotheque() {
   const { artiste, oeuvre } = colonnes();
-  $('liste').replaceChildren(...pistes.map(lignePiste));
+  $('liste').replaceChildren(...ordonnees().map(lignePiste));
   $('entete').className = `piste entete${artiste && oeuvre ? ' trois' : ''}`;
-  $('enteteA').textContent = artiste ? 'Artiste' : 'Film ou série';
+  majEntete();
   $('enteteO').hidden = !(artiste && oeuvre);
   $('aideFilms').hidden = !oeuvre;
   $('aideFilms').textContent = artiste

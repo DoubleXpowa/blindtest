@@ -66,6 +66,8 @@ input[type=text]{font:500 .95rem var(--body);color:var(--ink);background:var(--s
 .artiste-ligne{display:flex;flex-direction:column;gap:3px}
 input[type=text].surnom{font-size:.82rem;padding:4px 10px;background:transparent;border-style:dashed}
 .version{text-align:center;font-weight:700;font-size:.95rem;margin:28px 0 12px;color:var(--ink)}
+.bloc-dossier{display:grid;gap:8px;justify-items:center;text-align:center;margin-top:10px}
+#dossierEtat{display:grid;gap:8px;justify-items:center}
 .entete{padding-inline:2px;font-size:.8rem;font-weight:600;color:var(--muted)}
 .aide-mode{margin-top:8px}
 .equipe-ligne{display:flex;align-items:center;gap:8px;margin-bottom:8px}
@@ -233,6 +235,7 @@ summary{cursor:pointer;font-weight:600}
 .invit-ligne{display:flex;gap:8px;flex-wrap:wrap}
 .invit-ligne input{flex:1;min-width:0}
 .invite #changerRoleJ,#roleJoueur{display:none}
+.bureau #changerRole{display:none}
 </style>
 
 <header class="haut">
@@ -262,6 +265,12 @@ summary{cursor:pointer;font-weight:600}
           <p>Glisse tes fichiers audio ici</p>
           <button type="button" class="btn primaire" id="choisir">Choisir des fichiers</button>
           <input type="file" id="fichiers" multiple accept="audio/*,.mp3,.m4a,.aac,.wav,.ogg,.opus,.flac" hidden>
+        </div>
+        <div class="bloc-dossier" id="blocDossier" hidden>
+          <button type="button" class="btn" id="choisirDossier">Choisir un dossier de musiques</button>
+          <input type="file" id="dossierSimple" webkitdirectory multiple hidden>
+          <p class="note" id="noteDossier" hidden>Ce navigateur ne suit pas les dossiers : choisis-le à nouveau pour ajouter les nouveaux fichiers. Chrome ou Edge le font tout seuls.</p>
+          <div id="dossierEtat" hidden></div>
         </div>
         <p class="note" id="alerte" role="status" hidden></p>
         <p class="note" id="progres" role="status" hidden></p>
@@ -337,7 +346,7 @@ summary{cursor:pointer;font-weight:600}
     <p class="j-pied"><button type="button" class="btn lien" id="changerNom">Changer de nom</button> <button type="button" class="btn lien" id="changerRoleJ">Changer de rôle</button></p>
     <p class="j-pied"><button type="button" class="btn" id="quitterJoueur">Quitter la partie</button></p>
   </section>
-<p class="version" id="version">Version 7 · 31/12 à 15:14</p>
+<p class="version" id="version">Version 9 · 01/01 à 01:04</p>
 </main>
 <script>
 /*! PeerJS 1.5.4, licence MIT, (c) Michelle Bu, Eric Zhang et contributeurs */
@@ -2672,7 +2681,13 @@ var qrcode = function() {
     return c;
   }
   const salleCode = invite ? code : codeHote();
-  const lien = () => `${location.origin}${location.pathname}?salle=${salleCode}`;
+  // Dans l'application PC, les amis passent par la page web publiée : c'est elle que le lien ouvre
+  const PAGE_WEB = 'https://doublexpowa.github.io/blindtest/';
+  const lien = () => `${window.bureau ? PAGE_WEB : location.origin + location.pathname}?salle=${salleCode}`;
+  if (window.bureau) { // toujours animateur : pas de changement de rôle dans l'application
+    document.documentElement.classList.add('bureau');
+    try { localStorage.setItem('blindtest-role', 'hote'); } catch { /* stockage bloqué */ }
+  }
 
   const ecouteurs = { connexion: new Set(), pairs: new Set(), sujet: new Map() };
   const distants = new Map(); // chez l'animateur : connexion -> fiche du joueur
@@ -2854,7 +2869,7 @@ var qrcode = function() {
     qr.make();
     document.getElementById('qrInvit').innerHTML = qr.createSvgTag({ cellSize: 4, margin: 16, scalable: true });
   } catch (e) { console.error(e); }
-  if (location.protocol === 'file:') document.getElementById('noteInvit').textContent = 'Ce lien ne marche que sur ton ordinateur : ouvre la version en ligne (GitHub Pages) pour inviter tes amis.';
+  if (location.protocol === 'file:' && !window.bureau) document.getElementById('noteInvit').textContent = 'Ce lien ne marche que sur ton ordinateur : ouvre la version en ligne (GitHub Pages) pour inviter tes amis.';
 })();
 
 </script>
@@ -3592,6 +3607,7 @@ function lignePiste(p) {
       type: 'button', class: 'btn rond retirer', 'aria-label': `Retirer ${p.titre}`,
       onclick: () => {
         if (apercu === p.id) arreterApercu();
+        ignorerFichiers([p]);
         pistes = pistes.filter(x => x !== p);
         enFile(() => stock.retirer(p.id));
         rendreBibliotheque();
@@ -3747,6 +3763,7 @@ function brancherPrepa() {
     bouton.textContent = 'Tout retirer';
     arreterApercu();
     son.oublier();
+    ignorerFichiers(pistes);
     pistes = [];
     enFile(() => stock.vider());
     rendreBibliotheque();
@@ -4283,6 +4300,7 @@ async function ouvrirHote(donnees = {}) {
     } catch {
       alerte('Ce navigateur bloque l’enregistrement : tes morceaux ne seront pas conservés après fermeture.');
     }
+    brancherDossier(); // après la liste enregistrée, pour ne rien ajouter en double
   }
   // Reprise d'une partie quand la page est mise à jour
   if (donnees.partie) {
@@ -4456,6 +4474,130 @@ function revenirJoueur() {
   ecoute.demarrer();
   publierJoueur();
   rendreJoueur();
+}
+
+/* ---------- Dossier de musiques : choisi une fois, ses nouveaux fichiers s'ajoutent tout seuls (Chrome, Edge) ---------- */
+const AUDIO = /\.(mp3|m4a|aac|wav|ogg|oga|opus|flac)$/i;
+const dossier = { poignee: null, permis: false, occupe: false, branche: false };
+const clefFichier = (nom, taille) => `${nom}|${taille}`;
+// Les morceaux retirés à la main ne reviennent pas à la lecture suivante du dossier
+const lireIgnores = () => { try { return new Set(JSON.parse(localStorage.getItem('blindtest-ignores')) || []); } catch { return new Set(); } };
+const noterIgnores = s => { try { if (s.size) localStorage.setItem('blindtest-ignores', JSON.stringify([...s])); else localStorage.removeItem('blindtest-ignores'); } catch { /* stockage bloqué */ } };
+function ignorerFichiers(liste) {
+  if (!dossier.poignee) return;
+  const s = lireIgnores();
+  for (const p of liste) s.add(clefFichier(p.fichier, p.taille));
+  noterIgnores(s);
+}
+
+// L'accès au dossier se garde dans une petite base à part : localStorage ne sait pas le contenir
+function baseDossier(mode, action) {
+  return new Promise((ok, ko) => {
+    const req = indexedDB.open('blindtest-dossier', 1);
+    req.onupgradeneeded = () => req.result.createObjectStore('d');
+    req.onerror = () => ko(req.error);
+    req.onsuccess = () => {
+      const tx = req.result.transaction('d', mode), r = action(tx.objectStore('d'));
+      tx.oncomplete = () => { req.result.close(); ok(r?.result); };
+      tx.onerror = tx.onabort = () => { req.result.close(); ko(tx.error); };
+    };
+  });
+}
+
+async function fichiersDuDossier(rep, profondeur = 0, trouves = []) {
+  if (window.bureau) // application PC : on ne lit le contenu que des fichiers nouveaux
+    return (await window.bureau.lister(rep.chemin)).filter(f => Date.now() - f.modifie > 3000 || f.modifie > Date.now())
+      .map(f => ({ name: f.nom, size: f.taille, lire: async () => new File([await window.bureau.lire(f.chemin)], f.nom) }));
+  for await (const e of rep.values()) {
+    if (e.kind === 'directory') { if (profondeur < 4) await fichiersDuDossier(e, profondeur + 1, trouves); }
+    else if (AUDIO.test(e.name)) {
+      try {
+        const f = await e.getFile();
+        if (f.size && Date.now() - f.lastModified > 3000 || f.size && f.lastModified > Date.now()) trouves.push(f); // pas un fichier en cours de copie
+      } catch { /* fichier déplacé entre-temps */ }
+    }
+  }
+  return trouves;
+}
+
+async function lireDossier() {
+  if (!dossier.poignee || !dossier.permis || dossier.occupe || $('prepa').hidden || analyse.total) return;
+  dossier.occupe = true;
+  try {
+    const ignores = lireIgnores(), connus = new Set(pistes.map(p => clefFichier(p.fichier, p.taille)));
+    const neufs = (await fichiersDuDossier(dossier.poignee)).filter(f => {
+      const c = clefFichier(f.name, f.size);
+      if (connus.has(c) || ignores.has(c)) return false;
+      connus.add(c);
+      return true;
+    }).sort((a, b) => a.name.localeCompare(b.name, 'fr'));
+    if (neufs.length) {
+      const fichiers = [];
+      for (const f of neufs) fichiers.push(f.lire ? await f.lire() : f);
+      await ajouterFichiers(fichiers);
+    }
+    rendreDossier(neufs.length ? `${pluriel(neufs.length, 'morceau', 'morceaux')} ajouté${neufs.length > 1 ? 's' : ''}.` : '');
+  } catch (e) {
+    console.error(e);
+    rendreDossier('Dossier introuvable : il a peut-être été déplacé ou renommé. Choisis-le à nouveau.');
+  } finally { dossier.occupe = false; }
+}
+
+function rendreDossier(message = '') {
+  const zone = $('dossierEtat'), d = dossier.poignee;
+  zone.hidden = !d;
+  if (!d) return zone.replaceChildren();
+  const bouton = (texte, classe, faire) => h('button', { type: 'button', class: classe, onclick: faire }, texte);
+  zone.replaceChildren(...[
+    h('p', { class: 'note' }, dossier.permis ? `Dossier suivi : « ${d.name} ». Les nouveaux fichiers s’ajoutent tout seuls. ${message}` : `Dossier « ${d.name} » : le navigateur demande de confirmer l’accès.`),
+    dossier.permis ? null : bouton(`Reprendre le dossier`, 'btn primaire', async () => {
+      try { dossier.permis = await d.requestPermission({ mode: 'read' }) === 'granted'; } catch (e) { console.error(e); }
+      rendreDossier();
+      lireDossier();
+    }),
+    bouton('Ne plus suivre ce dossier', 'btn lien', async () => {
+      dossier.poignee = null;
+      noterIgnores(new Set());
+      await baseDossier('readwrite', s => s.delete('dossier')).catch(() => {});
+      rendreDossier();
+    })
+  ].filter(Boolean));
+}
+
+async function choisirDossier() {
+  if (!window.bureau && !window.showDirectoryPicker) return $('dossierSimple').click(); // Firefox, Safari : on le relit à la main
+  let d;
+  try { d = window.bureau ? await window.bureau.choisirDossier() : await window.showDirectoryPicker({ id: 'blindtest', mode: 'read' }); } catch { return; }
+  if (!d) return; // fenêtre fermée
+  dossier.poignee = d;
+  dossier.permis = true;
+  noterIgnores(new Set());
+  await baseDossier('readwrite', s => s.put(d, 'dossier')).catch(e => console.error(e));
+  rendreDossier('Lecture du dossier…');
+  lireDossier();
+}
+
+async function brancherDossier() {
+  if (dossier.branche || !window.SALLE_GITHUB) return;
+  dossier.branche = true;
+  $('blocDossier').hidden = false;
+  $('choisirDossier').onclick = choisirDossier;
+  $('dossierSimple').onchange = async e => { await ajouterFichiers([...e.target.files].filter(f => AUDIO.test(f.name))); e.target.value = ''; };
+  if (!window.bureau && !window.showDirectoryPicker) {
+    $('noteDossier').hidden = false;
+    return;
+  }
+  window.addEventListener('focus', lireDossier);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) lireDossier(); });
+  setInterval(() => { if (!document.hidden) lireDossier(); }, 15000);
+  try {
+    const d = await baseDossier('readonly', s => s.get('dossier'));
+    if (!d) return;
+    dossier.poignee = d;
+    dossier.permis = Boolean(window.bureau) || await d.queryPermission({ mode: 'read' }) === 'granted';
+    rendreDossier();
+    lireDossier();
+  } catch (e) { console.error(e); }
 }
 
 
